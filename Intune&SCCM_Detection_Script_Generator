@@ -1,0 +1,1314 @@
+"""
+IntuneDetectionScriptGenerator.py
+=================================
+
+A single-file PyQt6 application that generates Microsoft Intune PowerShell
+Detection Scripts for Win32 app deployments.
+
+Features
+--------
+- File Detection (auto-detect path & version)
+- Registry Detection (Search installed apps OR Manual entry)
+- Combined File + Registry Detection
+- Search installed apps across HKLM 64-bit, HKLM WOW6432Node, and HKCU
+- Sortable results table with publisher / architecture filters
+- Search-as-you-type with debounce
+- Choice of registry value to detect (DisplayVersion, InstallLocation, etc.)
+- PowerShell script preview, copy-to-clipboard, save to file
+- Persistent settings (QSettings) - dark mode, last output folder, etc.
+- Modern dark/light themes
+- Validation, error / success dialogs, status bar, progress indicator
+
+Requirements
+------------
+- Windows 10 / 11
+- Python 3.11+
+- PyQt6   (pip install PyQt6)
+- pywin32 (pip install pywin32)  - used for accurate File Version metadata
+
+Run
+---
+    python IntuneDetectionScriptGenerator.py
+    
+  =======================  
+    Created By : Y.V
+  =======================
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import winreg
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from PyQt6.QtCore import (
+    Qt, QTimer, QThread, pyqtSignal, QSettings, QSize
+)
+from PyQt6.QtGui import QAction, QGuiApplication, QIcon, QPalette, QColor, QFont
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QGroupBox, QLabel, QLineEdit, QPushButton, QComboBox, QFileDialog,
+    QRadioButton, QButtonGroup, QTableWidget, QTableWidgetItem, QHeaderView,
+    QAbstractItemView, QMessageBox, QStatusBar, QProgressBar, QDialog,
+    QPlainTextEdit, QDialogButtonBox, QCheckBox, QStackedWidget, QToolBar,
+    QSizePolicy, QStyle
+)
+
+# Try to use pywin32 for accurate file version retrieval -----------------------
+try:
+    import win32api  # type: ignore
+    _HAS_WIN32 = True
+except ImportError:  # graceful fallback
+    _HAS_WIN32 = False
+
+
+# =============================================================================
+# Data Models
+# =============================================================================
+@dataclass
+class InstalledApp:
+    """Represents a single installed application discovered in the registry."""
+    display_name: str
+    publisher: str
+    version: str
+    hive: str            # "HKLM" or "HKCU"
+    path: str            # full registry sub-key path
+    architecture: str    # "64-bit", "32-bit", "User"
+    extra_values: dict[str, str] = field(default_factory=dict)
+
+
+# =============================================================================
+# Registry Scanner (background-thread safe)
+# =============================================================================
+class RegistryScanner(QThread):
+    """
+    Background thread that scans the three standard Uninstall hives for
+    installed applications matching an optional search term.
+    """
+    progress = pyqtSignal(int)
+    finished_with_results = pyqtSignal(list)
+    error_occurred = pyqtSignal(str)
+
+    UNINSTALL_LOCATIONS = [
+        (winreg.HKEY_LOCAL_MACHINE,
+         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+         "HKLM", "64-bit"),
+        (winreg.HKEY_LOCAL_MACHINE,
+         r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+         "HKLM", "32-bit"),
+        (winreg.HKEY_CURRENT_USER,
+         r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+         "HKCU", "User"),
+    ]
+
+    def __init__(self, search_term: str = "") -> None:
+        super().__init__()
+        self.search_term = (search_term or "").strip().lower()
+
+    # -------------------------------------------------------------------------
+    def run(self) -> None:  # noqa: D401
+        try:
+            results: list[InstalledApp] = []
+            total_locations = len(self.UNINSTALL_LOCATIONS)
+
+            for idx, (hkey, subkey, hive_name, arch) in enumerate(
+                    self.UNINSTALL_LOCATIONS):
+                results.extend(self._scan_location(hkey, subkey, hive_name, arch))
+                self.progress.emit(int(((idx + 1) / total_locations) * 100))
+
+            # de-duplicate (same DisplayName + path)
+            unique: dict[tuple[str, str], InstalledApp] = {}
+            for app in results:
+                unique[(app.display_name, app.path)] = app
+
+            self.finished_with_results.emit(list(unique.values()))
+        except Exception as exc:  # noqa: BLE001
+            self.error_occurred.emit(str(exc))
+
+    # -------------------------------------------------------------------------
+    def _scan_location(self, root: int, subkey: str, hive_name: str,
+                       arch: str) -> list[InstalledApp]:
+        """Enumerate one Uninstall hive and filter by the search term."""
+        found: list[InstalledApp] = []
+        try:
+            with winreg.OpenKey(root, subkey, 0, winreg.KEY_READ) as key:
+                i = 0
+                while True:
+                    try:
+                        child_name = winreg.EnumKey(key, i)
+                        i += 1
+                    except OSError:
+                        break
+
+                    full_path = f"{subkey}\\{child_name}"
+                    try:
+                        with winreg.OpenKey(root, full_path, 0,
+                                            winreg.KEY_READ) as child:
+                            values = self._read_all_values(child)
+                    except OSError:
+                        continue
+
+                    display_name = values.get("DisplayName", "").strip()
+                    if not display_name:
+                        continue  # skip orphan entries
+
+                    publisher = values.get("Publisher", "").strip()
+                    version = values.get("DisplayVersion", "").strip()
+
+                    if self.search_term:
+                        haystack = " ".join(
+                            (display_name, publisher, version)).lower()
+                        if self.search_term not in haystack:
+                            continue
+
+                    found.append(InstalledApp(
+                        display_name=display_name,
+                        publisher=publisher,
+                        version=version,
+                        hive=hive_name,
+                        path=full_path,
+                        architecture=arch,
+                        extra_values=values,
+                    ))
+        except FileNotFoundError:
+            pass  # hive does not exist (rare on HKCU)
+        return found
+
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _read_all_values(key) -> dict[str, str]:
+        """Read every value under the supplied registry key as strings."""
+        result: dict[str, str] = {}
+        i = 0
+        while True:
+            try:
+                name, data, _ = winreg.EnumValue(key, i)
+                i += 1
+                if isinstance(data, (list, tuple)):
+                    data = ", ".join(str(x) for x in data)
+                result[name] = str(data) if data is not None else ""
+            except OSError:
+                break
+        return result
+
+
+# =============================================================================
+# File Version Helper
+# =============================================================================
+class FileVersionReader:
+    """
+    Reads the Windows File Version metadata from PE files (EXE/DLL).
+
+    Matches the behavior of PowerShell's
+        (Get-Item <path>).VersionInfo.FileVersion
+    by reading the *string* FileVersion out of StringFileInfo (which is what
+    PowerShell shows), and falling back to the binary FileVersionMS/LS DWORDs
+    only if the string variant is unavailable.
+
+    Also defends against version resources whose StringFileInfo entries are
+    not NUL-terminated (e.g. some Bentley / vendor builds), which would
+    otherwise cause the next field (InternalName, etc.) to bleed into the
+    returned string.
+    """
+
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def read(path: str) -> str:
+        """Public entry point — returns a clean version string or ''. """
+        if not path or not os.path.isfile(path):
+            return ""
+
+        # 1) Preferred: pywin32 -> StringFileInfo\<lang><cp>\FileVersion
+        if _HAS_WIN32:
+            version = FileVersionReader._read_with_pywin32(path)
+            if version:
+                return version
+
+        # 2) Fallback: pure ctypes against version.dll
+        version = FileVersionReader._read_with_ctypes(path)
+        return version or ""
+
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _clean(text: str) -> str:
+        """Trim at first NUL and strip whitespace / non-printable tails."""
+        if not text:
+            return ""
+        # Cut at first embedded NUL (pywin32 sometimes returns the rest of the
+        # version block when the entry isn't NUL-terminated).
+        text = text.split("\x00", 1)[0]
+        # Drop any trailing non-printable / control chars.
+        text = "".join(ch for ch in text if ch.isprintable())
+        return text.strip()
+
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _read_with_pywin32(path: str) -> str:
+        """Return the StringFileInfo FileVersion (or binary fallback)."""
+        try:
+            # Try every translation entry in VarFileInfo, then a few common
+            # fallbacks (English-US Unicode, English-US CP1252, language-neutral).
+            translations: list[tuple[int, int]] = []
+            try:
+                translations = list(
+                    win32api.GetFileVersionInfo(path, r"\VarFileInfo\Translation")
+                    or []
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+            for fallback in [(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)]:
+                if fallback not in translations:
+                    translations.append(fallback)
+
+            for lang, codepage in translations:
+                sub_block = "\\StringFileInfo\\%04X%04X\\FileVersion" % (
+                    lang, codepage)
+                try:
+                    value = win32api.GetFileVersionInfo(path, sub_block)
+                except Exception:  # noqa: BLE001
+                    value = None
+                cleaned = FileVersionReader._clean(str(value) if value else "")
+                if cleaned:
+                    return cleaned
+
+            # Binary fallback (FileVersionMS / FileVersionLS DWORDs)
+            try:
+                info = win32api.GetFileVersionInfo(path, "\\")
+                ms = int(info.get("FileVersionMS", 0))
+                ls = int(info.get("FileVersionLS", 0))
+                if ms or ls:
+                    return (f"{(ms >> 16) & 0xFFFF}.{ms & 0xFFFF}."
+                            f"{(ls >> 16) & 0xFFFF}.{ls & 0xFFFF}")
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _read_with_ctypes(path: str) -> str:
+        """Pure-ctypes fallback that mirrors the pywin32 logic."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            version_dll = ctypes.WinDLL("version", use_last_error=True)
+
+            GetFileVersionInfoSizeW = version_dll.GetFileVersionInfoSizeW
+            GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR,
+                                                ctypes.POINTER(wintypes.DWORD)]
+            GetFileVersionInfoSizeW.restype = wintypes.DWORD
+
+            GetFileVersionInfoW = version_dll.GetFileVersionInfoW
+            GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                                            wintypes.DWORD, wintypes.LPVOID]
+            GetFileVersionInfoW.restype = wintypes.BOOL
+
+            VerQueryValueW = version_dll.VerQueryValueW
+            VerQueryValueW.argtypes = [wintypes.LPCVOID, wintypes.LPCWSTR,
+                                       ctypes.POINTER(wintypes.LPVOID),
+                                       ctypes.POINTER(wintypes.UINT)]
+            VerQueryValueW.restype = wintypes.BOOL
+
+            dummy = wintypes.DWORD(0)
+            size = GetFileVersionInfoSizeW(path, ctypes.byref(dummy))
+            if not size:
+                return ""
+
+            buf = ctypes.create_string_buffer(size)
+            if not GetFileVersionInfoW(path, 0, size, buf):
+                return ""
+
+            # --- Read \VarFileInfo\Translation to find languages -------------
+            translations: list[tuple[int, int]] = []
+            ptr = wintypes.LPVOID()
+            length = wintypes.UINT(0)
+            if VerQueryValueW(buf, r"\VarFileInfo\Translation",
+                              ctypes.byref(ptr), ctypes.byref(length)) \
+                    and ptr and length.value:
+                # Each entry is two WORDs: language id, codepage
+                count = length.value // 4
+                arr = ctypes.cast(
+                    ptr, ctypes.POINTER(wintypes.WORD * (count * 2))).contents
+                for i in range(count):
+                    translations.append((arr[i * 2], arr[i * 2 + 1]))
+
+            for fallback in [(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)]:
+                if fallback not in translations:
+                    translations.append(fallback)
+
+            for lang, codepage in translations:
+                sub_block = "\\StringFileInfo\\%04X%04X\\FileVersion" % (
+                    lang, codepage)
+                ptr = wintypes.LPVOID()
+                length = wintypes.UINT(0)
+                if VerQueryValueW(buf, sub_block,
+                                  ctypes.byref(ptr),
+                                  ctypes.byref(length)) \
+                        and ptr and length.value:
+                    # length.value is in characters (incl. NUL). Read at most
+                    # that many, then trim at the first NUL just in case.
+                    raw = ctypes.wstring_at(ptr, length.value)
+                    cleaned = FileVersionReader._clean(raw)
+                    if cleaned:
+                        return cleaned
+
+            # --- Binary fallback: VS_FIXEDFILEINFO ---------------------------
+            ptr = wintypes.LPVOID()
+            length = wintypes.UINT(0)
+            if VerQueryValueW(buf, "\\", ctypes.byref(ptr),
+                              ctypes.byref(length)) \
+                    and ptr and length.value >= 16:
+                # struct VS_FIXEDFILEINFO: dwSignature, dwStrucVersion,
+                # dwFileVersionMS, dwFileVersionLS, ...
+                ffi = ctypes.cast(
+                    ptr, ctypes.POINTER(wintypes.DWORD * 4)).contents
+                ms, ls = ffi[2], ffi[3]
+                if ms or ls:
+                    return (f"{(ms >> 16) & 0xFFFF}.{ms & 0xFFFF}."
+                            f"{(ls >> 16) & 0xFFFF}.{ls & 0xFFFF}")
+        except Exception:  # noqa: BLE001
+            return ""
+        return ""
+
+# =============================================================================
+# PowerShell Generator
+# =============================================================================
+class PowerShellGenerator:
+    """Builds Intune-friendly PowerShell detection scripts."""
+
+    REGISTRY_HIVE_MAP = {
+        "HKLM": "HKLM:",
+        "HKCU": "HKCU:",
+        "HKCR": "HKCR:",
+        "HKU":  "HKU:",
+    }
+
+    # -------------------------------------------------------------------------
+    def generate(
+        self,
+        *,
+        detection_method: str,                    # File / Registry / Both
+        application_name: str,
+        # File
+        file_path: str = "",
+        file_version: str = "",
+        # Registry
+        registry_hive: str = "HKLM",
+        registry_key: str = "",
+        registry_value_name: str = "",
+        registry_expected_value: str = "",
+        registry_condition: str = "Registry Value Equals",
+    ) -> str:
+        """Return a complete PowerShell detection script as a string."""
+        header = self._header(application_name, detection_method)
+        body_parts: list[str] = []
+
+        if detection_method in ("File", "Both"):
+            body_parts.append(self._file_block(file_path, file_version))
+        if detection_method in ("Registry", "Both"):
+            body_parts.append(self._registry_block(
+                registry_hive, registry_key, registry_value_name,
+                registry_expected_value, registry_condition))
+
+        footer = self._footer(detection_method)
+        return header + "\n".join(body_parts) + footer
+
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _header(app_name: str, method: str) -> str:
+        safe = app_name.replace("'", "''")
+        return f"""<#
+.SYNOPSIS
+    Intune Win32 App detection script for: {safe}
+
+.DESCRIPTION
+    Detection method: {method}
+    Generated by IntuneDetectionScriptGenerator.
+
+.NOTES
+    Exit 0  -> Detected     (application is installed)
+    Exit 1  -> Not Detected (application is missing)
+
+    Best practice:
+        * Never write to STDOUT unless 'Detected'
+        * Always return a non-zero exit code on failure
+        * Wrap all logic in try/catch
+#>
+
+$ErrorActionPreference = 'Stop'
+$Detected = $true
+
+"""
+
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _file_block(file_path: str, file_version: str) -> str:
+        path_escaped = file_path.replace("'", "''")
+        return f"""# ---------------------------------------------------------------------------
+# File Detection
+# ---------------------------------------------------------------------------
+$FilePath            = '{path_escaped}'
+$ExpectedFileVersion = '{file_version}'
+
+try {{
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {{
+        Write-Verbose "File not found: $FilePath"
+        $Detected = $false
+    }}
+    elseif ($ExpectedFileVersion) {{
+        $item = Get-Item -LiteralPath $FilePath -ErrorAction Stop
+        $actual = $item.VersionInfo.FileVersion
+        if ([string]::IsNullOrWhiteSpace($actual)) {{
+            Write-Verbose "File version metadata is empty."
+            $Detected = $false
+        }}
+        elseif ($actual.Trim() -ne $ExpectedFileVersion.Trim()) {{
+            Write-Verbose "Version mismatch. Expected '$ExpectedFileVersion', got '$actual'."
+            $Detected = $false
+        }}
+    }}
+}}
+catch {{
+    Write-Verbose "File detection failed: $_"
+    $Detected = $false
+}}
+
+"""
+
+    # -------------------------------------------------------------------------
+    def _registry_block(self, hive: str, key: str, value_name: str,
+                        expected: str, condition: str) -> str:
+        hive_ps = self.REGISTRY_HIVE_MAP.get(hive.upper(), "HKLM:")
+        key_clean = key.strip().lstrip("\\")
+        full_path = f"{hive_ps}\\{key_clean}"
+        path_escaped = full_path.replace("'", "''")
+        value_name_escaped = value_name.replace("'", "''")
+        expected_escaped = expected.replace("'", "''")
+
+        if condition == "Registry Key Exists":
+            check = """    if (-not (Test-Path -LiteralPath $RegistryPath)) {
+        Write-Verbose "Registry key not found: $RegistryPath"
+        $Detected = $false
+    }"""
+        elif condition == "Registry Value Exists":
+            check = """    if (-not (Test-Path -LiteralPath $RegistryPath)) {
+        $Detected = $false
+    }
+    else {
+        $props = Get-ItemProperty -LiteralPath $RegistryPath -ErrorAction Stop
+        if (-not ($props.PSObject.Properties.Name -contains $RegistryValueName)) {
+            Write-Verbose "Registry value '$RegistryValueName' not found."
+            $Detected = $false
+        }
+    }"""
+        elif condition == "Registry Value Contains":
+            check = """    if (-not (Test-Path -LiteralPath $RegistryPath)) {
+        $Detected = $false
+    }
+    else {
+        $actual = (Get-ItemProperty -LiteralPath $RegistryPath -Name $RegistryValueName -ErrorAction Stop).$RegistryValueName
+        if ($null -eq $actual -or ([string]$actual) -notlike "*$ExpectedRegistryValue*") {
+            Write-Verbose "Registry value does not contain expected substring."
+            $Detected = $false
+        }
+    }"""
+        else:  # Registry Value Equals (default)
+            check = """    if (-not (Test-Path -LiteralPath $RegistryPath)) {
+        $Detected = $false
+    }
+    else {
+        $actual = (Get-ItemProperty -LiteralPath $RegistryPath -Name $RegistryValueName -ErrorAction Stop).$RegistryValueName
+        if ($null -eq $actual) {
+            $Detected = $false
+        }
+        elseif (([string]$actual).Trim() -ne $ExpectedRegistryValue.Trim()) {
+            Write-Verbose "Registry value mismatch. Expected '$ExpectedRegistryValue', got '$actual'."
+            $Detected = $false
+        }
+    }"""
+
+        return f"""# ---------------------------------------------------------------------------
+# Registry Detection
+# ---------------------------------------------------------------------------
+$RegistryPath          = '{path_escaped}'
+$RegistryValueName     = '{value_name_escaped}'
+$ExpectedRegistryValue = '{expected_escaped}'
+
+try {{
+{check}
+}}
+catch {{
+    Write-Verbose "Registry detection failed: $_"
+    $Detected = $false
+}}
+
+"""
+
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _footer(method: str) -> str:
+        return f"""# ---------------------------------------------------------------------------
+# Final result
+# ---------------------------------------------------------------------------
+if ($Detected) {{
+    Write-Output 'Detected'
+    exit 0
+}}
+else {{
+    exit 1
+}}
+"""
+
+
+# =============================================================================
+# Script Preview Dialog
+# =============================================================================
+class ScriptPreviewDialog(QDialog):
+    """Modal dialog showing the generated script with copy-to-clipboard."""
+
+    def __init__(self, script_text: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle("PowerShell Script Preview")
+        self.resize(900, 650)
+
+        layout = QVBoxLayout(self)
+
+        self.text_edit = QPlainTextEdit()
+        self.text_edit.setPlainText(script_text)
+        font = QFont("Consolas")
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        font.setPointSize(10)
+        self.text_edit.setFont(font)
+        layout.addWidget(self.text_edit)
+
+        btn_row = QHBoxLayout()
+        self.copy_btn = QPushButton("📋 Copy to Clipboard")
+        self.copy_btn.clicked.connect(self._copy_to_clipboard)
+        btn_row.addWidget(self.copy_btn)
+        btn_row.addStretch()
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        btn_row.addWidget(buttons)
+
+        layout.addLayout(btn_row)
+
+    def _copy_to_clipboard(self) -> None:
+        QGuiApplication.clipboard().setText(self.text_edit.toPlainText())
+        QMessageBox.information(self, "Copied",
+                                "Script copied to clipboard.")
+
+
+# =============================================================================
+# Main Window
+# =============================================================================
+class MainWindow(QMainWindow):
+    """The main application window."""
+
+    SETTINGS_ORG = "IntuneTools"
+    SETTINGS_APP = "DetectionScriptGenerator"
+
+    SEARCH_DEBOUNCE_MS = 350
+
+    REGISTRY_VALUE_OPTIONS = [
+        "DisplayVersion", "InstallLocation", "InstallDate",
+        "Publisher", "InstallSource", "UninstallString",
+        "QuietUninstallString",
+    ]
+
+    # -------------------------------------------------------------------------
+    def __init__(self) -> None:
+        super().__init__()
+        self.settings = QSettings(self.SETTINGS_ORG, self.SETTINGS_APP)
+        self.generator = PowerShellGenerator()
+        self.scanner: Optional[RegistryScanner] = None
+        self._all_results: list[InstalledApp] = []
+        self._selected_app: Optional[InstalledApp] = None
+
+        self.setWindowTitle("Intune Detection Script Generator")
+        self.resize(1180, 780)
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._start_search)
+
+        self._build_ui()
+        self._load_settings()
+        self._update_visibility()
+
+    # -------------------------------------------------------------------------
+    # UI construction
+    # -------------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        self._build_toolbar()
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        # Detection method selector ------------------------------------------------
+        method_box = QGroupBox("Detection Method")
+        method_layout = QHBoxLayout(method_box)
+        self.rb_file = QRadioButton("File Detection")
+        self.rb_registry = QRadioButton("Registry Detection")
+        self.rb_both = QRadioButton("File + Registry Detection")
+        self.rb_file.setChecked(True)
+        self.method_group = QButtonGroup(self)
+        for rb in (self.rb_file, self.rb_registry, self.rb_both):
+            self.method_group.addButton(rb)
+            method_layout.addWidget(rb)
+            rb.toggled.connect(self._update_visibility)
+        method_layout.addStretch()
+        root.addWidget(method_box)
+
+        # Application name -------------------------------------------------------
+        app_box = QGroupBox("Application")
+        app_form = QFormLayout(app_box)
+        self.app_name_edit = QLineEdit()
+        self.app_name_edit.setPlaceholderText("e.g. Adobe Acrobat Reader DC")
+        app_form.addRow("Application Name:", self.app_name_edit)
+        root.addWidget(app_box)
+
+        # File group -------------------------------------------------------------
+        self.file_box = QGroupBox("File Detection")
+        file_form = QFormLayout(self.file_box)
+
+        file_row = QHBoxLayout()
+        self.file_path_edit = QLineEdit()
+        self.file_path_edit.setPlaceholderText(r"C:\Program Files\App\app.exe")
+        self.browse_file_btn = QPushButton("Browse…")
+        self.browse_file_btn.clicked.connect(self._browse_file)
+        file_row.addWidget(self.file_path_edit)
+        file_row.addWidget(self.browse_file_btn)
+        file_form.addRow("File Path:", file_row)
+
+        self.file_version_edit = QLineEdit()
+        self.file_version_edit.setPlaceholderText("Auto-detected")
+        file_form.addRow("File Version:", self.file_version_edit)
+
+        root.addWidget(self.file_box)
+
+        # Registry group ---------------------------------------------------------
+        self.registry_box = QGroupBox("Registry Detection")
+        reg_layout = QVBoxLayout(self.registry_box)
+
+        mode_row = QHBoxLayout()
+        mode_row.addWidget(QLabel("Mode:"))
+        self.rb_search_mode = QRadioButton(
+            "Search Installed Application (Recommended)")
+        self.rb_manual_mode = QRadioButton("Manual Entry")
+        self.rb_search_mode.setChecked(True)
+        self.reg_mode_group = QButtonGroup(self)
+        self.reg_mode_group.addButton(self.rb_search_mode)
+        self.reg_mode_group.addButton(self.rb_manual_mode)
+        self.rb_search_mode.toggled.connect(self._update_registry_mode)
+        mode_row.addWidget(self.rb_search_mode)
+        mode_row.addWidget(self.rb_manual_mode)
+        mode_row.addStretch()
+        reg_layout.addLayout(mode_row)
+
+        self.reg_stack = QStackedWidget()
+        reg_layout.addWidget(self.reg_stack)
+        self.reg_stack.addWidget(self._build_search_mode_widget())
+        self.reg_stack.addWidget(self._build_manual_mode_widget())
+
+        # Shared registry condition selector
+        condition_row = QHBoxLayout()
+        condition_row.addWidget(QLabel("Detection Condition:"))
+        self.condition_combo = QComboBox()
+        self.condition_combo.addItems([
+            "Registry Key Exists",
+            "Registry Value Exists",
+            "Registry Value Equals",
+            "Registry Value Contains",
+        ])
+        self.condition_combo.setCurrentText("Registry Value Equals")
+        condition_row.addWidget(self.condition_combo)
+        condition_row.addStretch()
+        reg_layout.addLayout(condition_row)
+
+        root.addWidget(self.registry_box)
+
+        # Output folder ----------------------------------------------------------
+        out_box = QGroupBox("Output")
+        out_form = QFormLayout(out_box)
+        out_row = QHBoxLayout()
+        self.output_folder_edit = QLineEdit()
+        self.output_folder_edit.setPlaceholderText(
+            "Folder where the .ps1 will be saved")
+        browse_out_btn = QPushButton("Browse…")
+        browse_out_btn.clicked.connect(self._browse_output_folder)
+        out_row.addWidget(self.output_folder_edit)
+        out_row.addWidget(browse_out_btn)
+        out_form.addRow("Output Folder:", out_row)
+        root.addWidget(out_box)
+
+        # Action buttons ---------------------------------------------------------
+        action_row = QHBoxLayout()
+        self.preview_btn = QPushButton("👁  Preview Script")
+        self.preview_btn.clicked.connect(self._preview_script)
+        self.generate_btn = QPushButton("⚙  Generate Script")
+        self.generate_btn.setDefault(True)
+        self.generate_btn.clicked.connect(self._generate_script_to_file)
+        action_row.addStretch()
+        action_row.addWidget(self.preview_btn)
+        action_row.addWidget(self.generate_btn)
+        root.addLayout(action_row)
+
+        # Status bar & progress --------------------------------------------------
+        self.status = QStatusBar()
+        self.setStatusBar(self.status)
+        self.progress = QProgressBar()
+        self.progress.setMaximumWidth(220)
+        self.progress.setVisible(False)
+        self.status.addPermanentWidget(self.progress)
+        self.status.showMessage("Ready.")
+
+    # -------------------------------------------------------------------------
+    def _build_toolbar(self) -> None:
+        toolbar = QToolBar("Main")
+        toolbar.setIconSize(QSize(20, 20))
+        toolbar.setMovable(False)
+        self.addToolBar(toolbar)
+
+        style = self.style()
+
+        new_action = QAction(
+            style.standardIcon(QStyle.StandardPixmap.SP_FileIcon),
+            "New", self)
+        new_action.triggered.connect(self._reset_form)
+        toolbar.addAction(new_action)
+
+        toolbar.addSeparator()
+
+        self.dark_mode_action = QAction("🌙 Dark Mode", self)
+        self.dark_mode_action.setCheckable(True)
+        self.dark_mode_action.toggled.connect(self._toggle_dark_mode)
+        toolbar.addAction(self.dark_mode_action)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding,
+                             QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+
+        about_action = QAction(
+            style.standardIcon(QStyle.StandardPixmap.SP_MessageBoxInformation),
+            "About", self)
+        about_action.triggered.connect(self._show_about)
+        toolbar.addAction(about_action)
+
+    # -------------------------------------------------------------------------
+    def _build_search_mode_widget(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        # Search bar
+        search_row = QHBoxLayout()
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText(
+            "Search by Display Name, Publisher or Version…")
+        self.search_edit.textChanged.connect(self._on_search_text_changed)
+        self.search_edit.returnPressed.connect(self._start_search)
+
+        self.search_btn = QPushButton("🔍 Search")
+        self.search_btn.clicked.connect(self._start_search)
+
+        search_row.addWidget(self.search_edit)
+        search_row.addWidget(self.search_btn)
+        layout.addLayout(search_row)
+
+        # Filters
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel("Filter Publisher:"))
+        self.publisher_filter = QComboBox()
+        self.publisher_filter.addItem("(All Publishers)")
+        self.publisher_filter.currentIndexChanged.connect(self._apply_filters)
+        filter_row.addWidget(self.publisher_filter, 2)
+
+        filter_row.addWidget(QLabel("Architecture:"))
+        self.arch_filter = QComboBox()
+        self.arch_filter.addItems(["All", "64-bit", "32-bit", "User"])
+        self.arch_filter.currentIndexChanged.connect(self._apply_filters)
+        filter_row.addWidget(self.arch_filter, 1)
+        layout.addLayout(filter_row)
+
+        # Results table
+        self.results_table = QTableWidget(0, 6)
+        self.results_table.setHorizontalHeaderLabels(
+            ["Display Name", "Publisher", "Version",
+             "Hive", "Architecture", "Registry Path"])
+        self.results_table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows)
+        self.results_table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.results_table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.results_table.setSortingEnabled(True)
+        self.results_table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Interactive)
+        self.results_table.horizontalHeader().setStretchLastSection(True)
+        self.results_table.itemDoubleClicked.connect(
+            self._populate_from_table)
+        self.results_table.itemSelectionChanged.connect(
+            self._populate_from_table)
+        layout.addWidget(self.results_table)
+
+        # Auto-populated registry fields
+        reg_form = QFormLayout()
+        self.search_hive_edit = QLineEdit()
+        self.search_hive_edit.setReadOnly(True)
+        self.search_key_edit = QLineEdit()
+        self.search_key_edit.setReadOnly(True)
+        self.search_value_name_combo = QComboBox()
+        self.search_value_name_combo.setEditable(True)
+        self.search_value_name_combo.addItems(self.REGISTRY_VALUE_OPTIONS)
+        self.search_value_name_combo.currentTextChanged.connect(
+            self._refresh_expected_from_selection)
+        self.search_expected_edit = QLineEdit()
+        reg_form.addRow("Registry Hive:", self.search_hive_edit)
+        reg_form.addRow("Registry Key:", self.search_key_edit)
+        reg_form.addRow("Value Name:", self.search_value_name_combo)
+        reg_form.addRow("Expected Value:", self.search_expected_edit)
+        layout.addLayout(reg_form)
+
+        return widget
+
+    # -------------------------------------------------------------------------
+    def _build_manual_mode_widget(self) -> QWidget:
+        widget = QWidget()
+        form = QFormLayout(widget)
+        form.setContentsMargins(0, 0, 0, 0)
+
+        self.manual_hive_combo = QComboBox()
+        self.manual_hive_combo.addItems(["HKLM", "HKCU", "HKCR", "HKU"])
+        form.addRow("Registry Hive:", self.manual_hive_combo)
+
+        self.manual_key_edit = QLineEdit()
+        self.manual_key_edit.setPlaceholderText(
+            r"SOFTWARE\Vendor\Product")
+        form.addRow("Registry Key:", self.manual_key_edit)
+
+        self.manual_value_name_edit = QLineEdit()
+        self.manual_value_name_edit.setPlaceholderText(
+            "DisplayVersion / InstallLocation / …")
+        form.addRow("Value Name:", self.manual_value_name_edit)
+
+        self.manual_expected_edit = QLineEdit()
+        self.manual_expected_edit.setPlaceholderText(
+            "Expected value to match")
+        form.addRow("Expected Value:", self.manual_expected_edit)
+
+        return widget
+
+    # -------------------------------------------------------------------------
+    # Visibility / mode handlers
+    # -------------------------------------------------------------------------
+    def _update_visibility(self) -> None:
+        wants_file = self.rb_file.isChecked() or self.rb_both.isChecked()
+        wants_reg = self.rb_registry.isChecked() or self.rb_both.isChecked()
+        self.file_box.setVisible(wants_file)
+        self.registry_box.setVisible(wants_reg)
+
+    def _update_registry_mode(self) -> None:
+        self.reg_stack.setCurrentIndex(
+            0 if self.rb_search_mode.isChecked() else 1)
+
+    # -------------------------------------------------------------------------
+    # File handling
+    # -------------------------------------------------------------------------
+    def _browse_file(self) -> None:
+        last_dir = self.settings.value("last_file_dir", "", type=str)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select executable or DLL", last_dir,
+            "Executable / DLL (*.exe *.dll);;All files (*.*)")
+        if not path:
+            return
+
+        self.file_path_edit.setText(path)
+        self.settings.setValue("last_file_dir", str(Path(path).parent))
+
+        version = FileVersionReader.read(path)
+        self.file_version_edit.setText(version)
+
+        if not self.app_name_edit.text().strip():
+            self.app_name_edit.setText(Path(path).stem)
+
+        if version:
+            self.status.showMessage(f"File version detected: {version}", 5000)
+        else:
+            self.status.showMessage(
+                "Could not read file version (file may have no metadata).",
+                5000)
+
+    # -------------------------------------------------------------------------
+    def _browse_output_folder(self) -> None:
+        start = self.output_folder_edit.text() or self.settings.value(
+            "last_output_dir", "", type=str)
+        path = QFileDialog.getExistingDirectory(
+            self, "Choose output folder", start)
+        if path:
+            self.output_folder_edit.setText(path)
+            self.settings.setValue("last_output_dir", path)
+
+    # -------------------------------------------------------------------------
+    # Search workflow
+    # -------------------------------------------------------------------------
+    def _on_search_text_changed(self, _text: str) -> None:
+        self._search_timer.start(self.SEARCH_DEBOUNCE_MS)
+
+    def _start_search(self) -> None:
+        if self.scanner and self.scanner.isRunning():
+            return  # one scan at a time
+
+        term = self.search_edit.text().strip()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setVisible(True)
+        self.search_btn.setEnabled(False)
+        self.status.showMessage("Scanning registry for installed apps…")
+
+        self.scanner = RegistryScanner(term)
+        self.scanner.progress.connect(self.progress.setValue)
+        self.scanner.finished_with_results.connect(self._on_scan_finished)
+        self.scanner.error_occurred.connect(self._on_scan_error)
+        self.scanner.start()
+
+    def _on_scan_finished(self, results: list[InstalledApp]) -> None:
+        self._all_results = results
+        self._refresh_publisher_filter()
+        self._apply_filters()
+        self.progress.setVisible(False)
+        self.search_btn.setEnabled(True)
+        self.status.showMessage(
+            f"Found {len(results)} installed application(s).", 5000)
+
+    def _on_scan_error(self, msg: str) -> None:
+        self.progress.setVisible(False)
+        self.search_btn.setEnabled(True)
+        QMessageBox.critical(self, "Registry scan failed", msg)
+        self.status.showMessage("Registry scan failed.", 5000)
+
+    def _refresh_publisher_filter(self) -> None:
+        current = self.publisher_filter.currentText()
+        publishers = sorted({
+            a.publisher for a in self._all_results if a.publisher})
+        self.publisher_filter.blockSignals(True)
+        self.publisher_filter.clear()
+        self.publisher_filter.addItem("(All Publishers)")
+        self.publisher_filter.addItems(publishers)
+        idx = self.publisher_filter.findText(current)
+        self.publisher_filter.setCurrentIndex(idx if idx >= 0 else 0)
+        self.publisher_filter.blockSignals(False)
+
+    def _apply_filters(self) -> None:
+        publisher = self.publisher_filter.currentText()
+        arch = self.arch_filter.currentText()
+
+        filtered = self._all_results
+        if publisher and publisher != "(All Publishers)":
+            filtered = [a for a in filtered if a.publisher == publisher]
+        if arch and arch != "All":
+            filtered = [a for a in filtered if a.architecture == arch]
+
+        self._populate_results_table(filtered)
+
+    def _populate_results_table(self, items: list[InstalledApp]) -> None:
+        self.results_table.setSortingEnabled(False)
+        self.results_table.setRowCount(0)
+        for app in items:
+            row = self.results_table.rowCount()
+            self.results_table.insertRow(row)
+            for col, text in enumerate([
+                app.display_name, app.publisher, app.version,
+                app.hive, app.architecture, app.path
+            ]):
+                item = QTableWidgetItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, app)
+                self.results_table.setItem(row, col, item)
+        self.results_table.setSortingEnabled(True)
+        self.results_table.resizeColumnsToContents()
+
+    # -------------------------------------------------------------------------
+    def _populate_from_table(self, *_args) -> None:
+        row = self.results_table.currentRow()
+        if row < 0:
+            return
+        item = self.results_table.item(row, 0)
+        if not item:
+            return
+        app: InstalledApp = item.data(Qt.ItemDataRole.UserRole)
+        if app is None:
+            return
+
+        self._selected_app = app
+        self.search_hive_edit.setText(app.hive)
+        self.search_key_edit.setText(app.path)
+
+        # Populate available values discovered in extra_values
+        self.search_value_name_combo.blockSignals(True)
+        self.search_value_name_combo.clear()
+        # Preferred ordering first, then anything else
+        seen: set[str] = set()
+        for v in self.REGISTRY_VALUE_OPTIONS:
+            self.search_value_name_combo.addItem(v)
+            seen.add(v)
+        for k in app.extra_values:
+            if k not in seen:
+                self.search_value_name_combo.addItem(k)
+        self.search_value_name_combo.setCurrentText("DisplayVersion")
+        self.search_value_name_combo.blockSignals(False)
+
+        self._refresh_expected_from_selection("DisplayVersion")
+
+        # Auto-fill application name if empty
+        if not self.app_name_edit.text().strip():
+            self.app_name_edit.setText(app.display_name)
+
+    def _refresh_expected_from_selection(self, value_name: str) -> None:
+        if not self._selected_app:
+            return
+        expected = self._selected_app.extra_values.get(value_name, "")
+        self.search_expected_edit.setText(expected)
+
+    # -------------------------------------------------------------------------
+    # Generation
+    # -------------------------------------------------------------------------
+    def _collect_config(self) -> Optional[dict]:
+        """Validate fields and return a config dict, or None on failure."""
+        app_name = self.app_name_edit.text().strip()
+        if not app_name:
+            QMessageBox.warning(self, "Missing field",
+                                "Please enter an Application Name.")
+            return None
+
+        method = ("Both" if self.rb_both.isChecked()
+                  else "Registry" if self.rb_registry.isChecked()
+                  else "File")
+
+        cfg: dict = {
+            "detection_method": method,
+            "application_name": app_name,
+        }
+
+        if method in ("File", "Both"):
+            fp = self.file_path_edit.text().strip()
+            fv = self.file_version_edit.text().strip()
+            if not fp:
+                QMessageBox.warning(self, "Missing field",
+                                    "Please select a file for File Detection.")
+                return None
+            cfg["file_path"] = fp
+            cfg["file_version"] = fv
+
+        if method in ("Registry", "Both"):
+            if self.rb_search_mode.isChecked():
+                hive = self.search_hive_edit.text().strip()
+                key = self.search_key_edit.text().strip()
+                value_name = self.search_value_name_combo.currentText().strip()
+                expected = self.search_expected_edit.text().strip()
+            else:
+                hive = self.manual_hive_combo.currentText().strip()
+                key = self.manual_key_edit.text().strip()
+                value_name = self.manual_value_name_edit.text().strip()
+                expected = self.manual_expected_edit.text().strip()
+
+            if not hive or not key:
+                QMessageBox.warning(
+                    self, "Missing field",
+                    "Registry Hive and Registry Key are required.")
+                return None
+
+            condition = self.condition_combo.currentText()
+            if condition in ("Registry Value Equals",
+                             "Registry Value Contains",
+                             "Registry Value Exists") and not value_name:
+                QMessageBox.warning(
+                    self, "Missing field",
+                    "Registry Value Name is required for the selected "
+                    "condition.")
+                return None
+            if condition in ("Registry Value Equals",
+                             "Registry Value Contains") and not expected:
+                QMessageBox.warning(
+                    self, "Missing field",
+                    "Expected Registry Value is required for the selected "
+                    "condition.")
+                return None
+
+            cfg["registry_hive"] = hive
+            cfg["registry_key"] = key
+            cfg["registry_value_name"] = value_name
+            cfg["registry_expected_value"] = expected
+            cfg["registry_condition"] = condition
+
+        return cfg
+
+    def _generate_script_text(self) -> Optional[str]:
+        cfg = self._collect_config()
+        if not cfg:
+            return None
+        return self.generator.generate(**cfg)
+
+    def _preview_script(self) -> None:
+        script = self._generate_script_text()
+        if script is None:
+            return
+        ScriptPreviewDialog(script, self).exec()
+
+    def _generate_script_to_file(self) -> None:
+        script = self._generate_script_text()
+        if script is None:
+            return
+
+        out_dir = self.output_folder_edit.text().strip()
+        if not out_dir:
+            QMessageBox.warning(self, "Missing field",
+                                "Please choose an output folder.")
+            return
+        if not os.path.isdir(out_dir):
+            try:
+                os.makedirs(out_dir, exist_ok=True)
+            except OSError as exc:
+                QMessageBox.critical(self, "Folder error",
+                                     f"Cannot create folder:\n{exc}")
+                return
+
+        safe_name = "".join(
+            c for c in self.app_name_edit.text().strip()
+            if c.isalnum() or c in (" ", "_", "-")).strip().replace(" ", "_")
+        if not safe_name:
+            safe_name = "Application"
+
+        out_path = Path(out_dir) / f"{safe_name}_Detection.ps1"
+        try:
+            out_path.write_text(script, encoding="utf-8-sig")
+        except OSError as exc:
+            QMessageBox.critical(self, "Write failed",
+                                 f"Could not save script:\n{exc}")
+            return
+
+        self.settings.setValue("last_output_dir", out_dir)
+        QMessageBox.information(
+            self, "Success",
+            f"Detection script generated successfully:\n\n{out_path}")
+        self.status.showMessage(f"Saved: {out_path}", 7000)
+
+    # -------------------------------------------------------------------------
+    # Settings persistence
+    # -------------------------------------------------------------------------
+    def _load_settings(self) -> None:
+        self.output_folder_edit.setText(
+            self.settings.value("last_output_dir", "", type=str))
+        dark = self.settings.value("dark_mode", False, type=bool)
+        self.dark_mode_action.setChecked(dark)
+        # Restore geometry
+        geom = self.settings.value("geometry")
+        if geom is not None:
+            self.restoreGeometry(geom)
+
+    def _save_settings(self) -> None:
+        self.settings.setValue("last_output_dir",
+                               self.output_folder_edit.text())
+        self.settings.setValue("dark_mode",
+                               self.dark_mode_action.isChecked())
+        self.settings.setValue("geometry", self.saveGeometry())
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._save_settings()
+        super().closeEvent(event)
+
+    # -------------------------------------------------------------------------
+    # Misc
+    # -------------------------------------------------------------------------
+    def _reset_form(self) -> None:
+        if QMessageBox.question(
+                self, "New",
+                "Clear all fields and start a new detection script?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.app_name_edit.clear()
+        self.file_path_edit.clear()
+        self.file_version_edit.clear()
+        self.search_edit.clear()
+        self.search_hive_edit.clear()
+        self.search_key_edit.clear()
+        self.search_expected_edit.clear()
+        self.manual_key_edit.clear()
+        self.manual_value_name_edit.clear()
+        self.manual_expected_edit.clear()
+        self.results_table.setRowCount(0)
+        self._all_results = []
+        self._selected_app = None
+        self.status.showMessage("Form reset.", 3000)
+
+    def _show_about(self) -> None:
+        QMessageBox.about(
+            self, "About",
+            "<h3>Intune Detection Script Generator</h3>"
+            "<p>Generates Microsoft Intune Win32 App PowerShell "
+            "detection scripts from a simple, modern GUI.</p>"
+            "<p>PyQt6 · Python 3.11+ · Windows 10/11</p>")
+
+    # -------------------------------------------------------------------------
+    # Theming
+    # -------------------------------------------------------------------------
+    def _toggle_dark_mode(self, enabled: bool) -> None:
+        app = QApplication.instance()
+        if not app:
+            return
+        if enabled:
+            self._apply_dark_palette(app)
+        else:
+            app.setPalette(app.style().standardPalette())
+        self.settings.setValue("dark_mode", enabled)
+
+    @staticmethod
+    def _apply_dark_palette(app: QApplication) -> None:
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(30, 30, 30))
+        palette.setColor(QPalette.ColorRole.WindowText, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.Base, QColor(22, 22, 22))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(40, 40, 40))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.ToolTipText, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.Text, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.Button, QColor(45, 45, 45))
+        palette.setColor(QPalette.ColorRole.ButtonText, Qt.GlobalColor.white)
+        palette.setColor(QPalette.ColorRole.BrightText, Qt.GlobalColor.red)
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(38, 110, 200))
+        palette.setColor(QPalette.ColorRole.HighlightedText,
+                         Qt.GlobalColor.white)
+        app.setPalette(palette)
+
+
+# =============================================================================
+# Entry point
+# =============================================================================
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("Intune Detection Script Generator")
+    app.setOrganizationName("IntuneTools")
+    app.setStyle("Fusion")
+
+    window = MainWindow()
+    window.show()
+
+    # Apply dark mode AFTER window construction so palette propagates correctly.
+    if window.dark_mode_action.isChecked():
+        window._apply_dark_palette(app)
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
